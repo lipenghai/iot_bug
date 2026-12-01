@@ -1,148 +1,65 @@
 ## TP-Link WR841
-> bin_vision: WR841 httpd（具体固件版本与硬件修订待确认）
+> bin_vision: WR841 httpd (firmware version and hardware revision not confirmed)
 > httpd
 > /userRpm/WzdL2TPRpm.htm
 >
-> type: command injection
+> type: command injection (CWE-78)
 > string: L2TPServerName
 
 ### description
 
-`/userRpm/WzdL2TPRpm.htm` 的页面处理函数 `sub_437414()` 从 HTTP 请求中读取 `L2TPServerName`。在动态地址模式下，该值只经过 `swChkL2tpDomain()` 的弱地址校验：字符串不能为空；如果内容不是纯 IPv4 地址，则按域名直接放行。代码没有过滤 Shell 元字符，也没有在后续命令拼接前进行转义。
+The `httpd` handler `sub_437414` for `/userRpm/WzdL2TPRpm.htm` reads the `L2TPServerName` request parameter. In the dynamic-address mode, `swChkL2tpDomain` accepts any non-empty value that is not recognized as an IPv4 address as a domain name. It does not reject shell metacharacters.
 
-第一次提交时，服务器名被复制到 L2TP 配置结构的偏移 `0x1c`，随后由 `ucSetL2tpCfg()` 存入同一配置区并持久化。第二次提交通过同一个页面和处理函数进入 `swSetL2tpCfg()`；该函数先由 `swGetL2tpCfg()`、`ucGetL2tpCfg()` 读回第一次保存的旧配置，再把旧服务器名通过 `snprintf()` 拼入 `route del -host %s`。最终，完整命令交给 `tp_systemEx()`，后者使用 `/bin/sh -c` 执行。
+The first configuration update stores the unescaped server name in the L2TP configuration through `ucSetL2tpCfg`. On a subsequent update, `swSetL2tpCfg` loads the previous configuration with `swGetL2tpCfg` and `ucGetL2tpCfg`. When the old route is removed, the stored server name is inserted into `route del -host %s` with `snprintf` and passed to `tp_systemEx`, which executes the command through `/bin/sh -c`.
 
-因此，`snprintf()` 的长度限制只能限制单个字段的长度，不能消除服务器名中 Shell 元字符的语义。即使前面的 `route` 命令失败，Shell 仍可能继续解释同一命令行中的后续语句。
+The vulnerable value is the previously stored `L2TPServerName`, not the `ClientId` field. A length limit on the field does not remove the shell semantics of characters retained in the command.
 
-漏洞链：`httpGetEnv("L2TPServerName")` -> `sub_437414()` 弱校验 -> `ucSetL2tpCfg()` 保存配置 -> `ucGetL2tpCfg()` 读取旧值 -> `snprintf("route del -host %s")` -> `tp_systemEx()` -> `/bin/sh -c`。
+Vulnerability chain: `httpGetEnv("L2TPServerName")` -> `sub_437414` weak validation -> `ucSetL2tpCfg` -> `ucGetL2tpCfg` -> `snprintf("route del -host %s")` -> `tp_systemEx` -> shell command execution.
 
-需要强调的是，注入来源是第一次保存的 `L2TPServerName`，不是 `ClientId`。`ClientId` 在 `sub_437414()` 中只参与页面输出。第二次请求的新服务器名也不会直接进入这次命令；实际被拼接的是第二次提交开始前已经保存在配置区中的旧值。
+The normal web path requires an authenticated administrative session for each request. The command runs with the privileges of `httpd`. The source-to-sink flow has been confirmed by static IDA analysis; device-level reproduction, exact process privileges, and persistence after reboot have not been verified.
 
-在动态地址模式下，第二次请求需要改变账号或密码，才能稳定进入删除旧路由的分支。以下任一条件成立时均会进入该分支：
+Relevant functions:
 
-- 新旧配置的 `cfg[2]` 都为 `0`，即新旧配置均为静态地址模式；
-- 新旧账号的前 120 字节不同；
-- 新旧密码的前 120 字节不同。
-
-按当前样本的正常 Web 分发路径，两次操作都必须先登录，并在每次请求中通过凭据与会话检查。`ucSetL2tpCfg()`、`ucGetL2tpCfg()` 和 `tp_systemEx()` 本身不检查登录，但通过本页面调用时受上游 `httpDispatcher()` 的统一认证约束。因此该问题应描述为“认证后的配置存储型命令注入”。本报告没有排除尚未发现的其他认证绕过路径，也没有验证远程管理服务是否向 WAN 暴露。
-
-本次结论基于 IDA 伪代码和关键 MIPS 汇编，静态确认了 source-to-sink 数据流；尚未发送设备请求、运行调试器或执行测试命令，因此真机动态复现、进程实际权限以及重启后的配置保留行为仍待验证。
-
-相关函数如下：
-
-| 函数入口 | 函数名 | 职责 | 关键位置 |
-|---|---|---|---|
-| `0x437414` | `sub_437414` | 读取 L2TP 页面参数、校验并提交配置 | `0x43773c` 读取参数；`0x437978` 调用 `swSetL2tpCfg()` |
-| `0x5064c8` | `httpGetEnv` | 从请求参数表读取 `L2TPServerName` | 调用点 `0x43773c` |
-| `0x47b980` | `swChkL2tpDomain` | 动态地址模式下的服务器名校验 | 调用点 `0x437944` |
-| `0x47c270` | `swSetL2tpCfg` | 读取旧配置、清理旧路由并保存新配置 | `0x47c298`、`0x47c420`、`0x47c438`、`0x47c49c` |
-| `0x49221c` | `ucSetL2tpCfg` | 将新配置写入配置区并请求持久化 | `0x492310`、`0x492328` |
-| `0x47bef0` | `swGetL2tpCfg` | 取得旧 L2TP 配置 | `0x47bf34` 调用 `ucGetL2tpCfg()` |
-| `0x49202c` | `ucGetL2tpCfg` | 从配置区原样读取旧配置 | `0x4920b8` 执行复制 |
-| `0x4eeb74` | `tp_systemEx` | 将完整命令交给 `/bin/sh -c` | `0x4eebfc` 调用 `execve()` |
+| Address | Function | Role |
+|---|---|---|
+| `0x437414` | `sub_437414` | L2TP page handler and configuration update |
+| `0x5064c8` | `httpGetEnv` | Reads `L2TPServerName` |
+| `0x47b980` | `swChkL2tpDomain` | Weak server-name validation |
+| `0x47c270` | `swSetL2tpCfg` | Reads the old configuration and builds the route command |
+| `0x49221c` | `ucSetL2tpCfg` | Stores the new configuration |
+| `0x49202c` | `ucGetL2tpCfg` | Reads the stored configuration |
+| `0x4eeb74` | `tp_systemEx` | Executes the command with `/bin/sh -c` |
 
 ### code
 
-> 以下代码依据当前 IDA 伪代码整理，只保留与数据流和命令执行有关的关键路径；函数签名、局部变量名和部分控制流已经过简化，不是完整反编译输出。
+The following excerpts are simplified from the current IDA pseudocode and retain only the relevant data flow.
 
-#### 第一次操作：保存 L2TPServerName
-
-页面处理函数从请求中读取服务器名。动态地址模式下，非 IPv4 的非空字符串会通过 `swChkL2tpDomain()`。随后，服务器名随新配置进入 `ucSetL2tpCfg()`：
+#### configuration write
 
 ~~~c
-int sub_437414(http_request *req)
-{
-    l2tp_cfg new_cfg;
-    char *server;
+server = httpGetEnv(req, "L2TPServerName");              // 0x43773c
+strncpy(&cfg.server_name, server, 63);                   // 0x437768
 
-    new_cfg = swGetL2tpCfg();                                  // 0x4375d8
-    server = httpGetEnv(req, "L2TPServerName");                // 0x43773c
+if (swChkL2tpDomain(&cfg) != 0)                          // 0x437944
+    return error;
 
-    strncpy(&new_cfg.server_name /* config + 0x1c */,
-            server,
-            63);                                               // 0x437768
+swSetL2tpCfg(&cfg);                                      // 0x437978
+/* swSetL2tpCfg later calls ucSetL2tpCfg to store cfg. */
+~~~
 
-    if (swChkL2tpDomain(&new_cfg) != 0)                        // 0x437944
-        return error;
+#### configuration read and command execution
 
-    swSetL2tpCfg(&new_cfg);                                    // 0x437978
-    return 0;
+~~~c
+swGetL2tpCfg(&old_cfg);                                  // 0x47c298
+
+if (/* the old route must be removed */) {
+    snprintf(command,
+             sizeof(command),
+             "route del -host %s",
+             old_cfg.server_name);                       // 0x47c420
+
+    tp_systemEx(command);                                // 0x47c438
 }
 ~~~
 
-`ucSetL2tpCfg()` 将第一次提交的新配置复制到配置区并保存：
-
-~~~c
-int ucSetL2tpCfg(l2tp_cfg *new_cfg)
-{
-    memcpy(&config_store[wan_index],
-           new_cfg,
-           368);                                               // 0x492310
-
-    usrconf_save();                                            // 0x492328
-    return 0;
-}
-~~~
-
-第一次调用 `swSetL2tpCfg()` 时也可能清理旧路由，但这里使用第一次提交之前的服务器名。本次提交的服务器名要等保存完成后，才会成为下一次请求能够读到的旧值。
-
-#### 第二次操作：读取旧值并执行路由删除命令
-
-第二次调用 `swSetL2tpCfg()` 时，函数先读取旧配置，再在满足路由删除条件时拼接并执行命令。读取过程不替换服务器名字段：
-
-~~~c
-int swSetL2tpCfg(l2tp_cfg *new_cfg)
-{
-    l2tp_cfg old_cfg;
-    char command[...];
-
-    swGetL2tpCfg(&old_cfg);                                    // 0x47c298
-
-    if (must_delete_old_route(&old_cfg, new_cfg)) {
-        snprintf(command,
-                 sizeof(command),
-                 "route del -host %s",
-                 old_cfg.server_name);                         // 0x47c420
-
-        tp_systemEx(command);                                  // 0x47c438
-    }
-
-    ucSetL2tpCfg(new_cfg);                                     // 0x47c49c
-    return 0;
-}
-~~~
-
-旧配置经以下调用返回：
-
-~~~c
-int swGetL2tpCfg(l2tp_cfg *old_cfg)
-{
-    return ucGetL2tpCfg(old_cfg);                              // 0x47bf34
-}
-
-int ucGetL2tpCfg(l2tp_cfg *old_cfg)
-{
-    memcpy(old_cfg,
-           &config_store[wan_index],
-           368);                                               // 0x4920b8
-    return 0;
-}
-~~~
-
-`tp_systemEx()` 虽然内部调用 `execve()`，但执行对象是 Shell，参数为 `{"sh", "-c", command, NULL}`，而不是把服务器名作为独立参数直接交给 `route`：
-
-~~~c
-void tp_systemEx(const char *command)
-{
-    char *argv[] = {
-        "sh",
-        "-c",
-        command,
-        NULL
-    };
-
-    execve("/bin/sh", argv, NULL);                             // 0x4eebfc
-}
-~~~
-
-因此，配置区中偏移 `0x1c` 的旧服务器名会被 Shell 当作完整命令文本的一部分解释。该数据流在当前 `httpd` 样本中静态成立，但只有在隔离测试环境完成请求和观察点验证后，才能把结论从“静态确认的数据流”提升为“真机动态复现”。
+`tp_systemEx` invokes `execve("/bin/sh", {"sh", "-c", command, NULL}, NULL)`. Therefore, the stored server name is interpreted as part of a shell command rather than as a separate argument to `route`.
